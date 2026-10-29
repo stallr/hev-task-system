@@ -29,7 +29,7 @@ struct _HevRBTreeNode
     uintptr_t __parent_color;
     HevRBTreeNode *right;
     HevRBTreeNode *left;
-} __attribute__ ((aligned (sizeof (void *))));
+} __attribute__ ((aligned (sizeof (uintptr_t))));
 
 static inline int
 hev_rbtree_node_empty (HevRBTreeNode *node)

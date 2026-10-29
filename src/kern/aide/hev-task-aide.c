@@ -7,11 +7,9 @@
  ============================================================================
  */
 
-#include <poll.h>
 #include <errno.h>
-#include <unistd.h>
-#include <pthread.h>
 
+#include "sys/hev-sys-private.h"
 #include <hev-task.h>
 #include <hev-task-io.h>
 
@@ -20,8 +18,8 @@
 
 #include "hev-task-aide.h"
 
-static pthread_t thread;
-static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static HevSysThread thread;
+static HevSysMutex mutex = HEV_SYS_MUTEX_INITIALIZER;
 static HevTaskIOReactor *reactor;
 
 static void *
@@ -52,13 +50,13 @@ hev_task_aide_init (void)
 {
     int res = 0;
 
-    pthread_mutex_lock (&mutex);
+    hev_sys_mutex_lock (&mutex);
     if (!reactor) {
         reactor = hev_task_io_reactor_new ();
         if (!reactor) {
             res = -1;
         } else {
-            res = pthread_create (&thread, NULL, hev_task_aide_entry, NULL);
+            res = hev_sys_thread_create (&thread, hev_task_aide_entry, NULL);
             if (res != 0) {
                 hev_task_io_reactor_destroy (reactor);
                 reactor = NULL;
@@ -66,7 +64,7 @@ hev_task_aide_init (void)
             }
         }
     }
-    pthread_mutex_unlock (&mutex);
+    hev_sys_mutex_unlock (&mutex);
 
     return res;
 }

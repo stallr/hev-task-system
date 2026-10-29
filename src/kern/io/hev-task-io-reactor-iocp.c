@@ -7,7 +7,7 @@
  ============================================================================
  */
 
-#if defined(__MSYS__)
+#if defined(__MSYS__) || (defined(_WIN32) && !defined(__CYGWIN__))
 
 #include <assert.h>
 #include <stdint.h>
@@ -19,7 +19,6 @@
 #include "lib/misc/hev-compiler.h"
 
 #include "kern/io/hev-task-io-reactor.h"
-#include "kern/task/hev-task-private.h"
 
 typedef struct _HevTaskIOReactorIOCPNode HevTaskIOReactorIOCPNode;
 
@@ -29,16 +28,14 @@ struct _HevTaskIOReactorIOCPNode
 
     int ref_count;
     int events;
-    int pending;
+    int queued;
 
-    intptr_t handle;
+    uintptr_t handle;
     void *data;
-    HevTask *task_ref;
 
     void *ihandle;
     void *ehandle;
     void *whandle;
-    long registered_events;
 };
 
 static HevTaskIOReactorIOCPNode *
@@ -55,20 +52,6 @@ hev_task_io_reactor_iocp_node_new (void)
     atomic_store_explicit (rcp, 1, memory_order_relaxed);
 
     return node;
-}
-
-static HevTask *
-hev_task_io_reactor_iocp_node_resolve_task_ref (void *data)
-{
-    HevTaskSchedEntity *sched_entity = data;
-
-    if (!sched_entity || !sched_entity->task)
-        return NULL;
-
-    if (&sched_entity->task->sched_entity != sched_entity)
-        return NULL;
-
-    return hev_task_ref (sched_entity->task);
 }
 
 static void
@@ -90,9 +73,33 @@ hev_task_io_reactor_iocp_node_unref (HevTaskIOReactorIOCPNode *node)
         return;
 
     assert (rc >= 1);
-    if (node->task_ref)
-        hev_task_unref (node->task_ref);
     free (node);
+}
+
+static int
+hev_task_io_reactor_iocp_node_detach (HevTaskIOReactorIOCP *self,
+                                      HevTaskIOReactorIOCPNode *node)
+{
+    if (node->whandle) {
+        if (!UnregisterWaitEx (node->whandle, INVALID_HANDLE_VALUE))
+            return -1;
+        node->whandle = NULL;
+    }
+
+    if (node->ehandle && node->handle != (uintptr_t)node->ehandle) {
+        uintptr_t sock = hev_sys_handle_to_socket (node->handle);
+
+        /* The owner may have closed the socket without deleting it. */
+        if (sock != HEV_SYS_INVALID_SOCKET)
+            WSAEventSelect (sock, NULL, 0);
+        WSACloseEvent (node->ehandle);
+    }
+    node->ehandle = NULL;
+
+    hev_rbtree_erase (&self->tree, &node->base);
+    hev_task_io_reactor_iocp_node_unref (node);
+
+    return 0;
 }
 
 static int
@@ -122,7 +129,7 @@ hev_task_io_reactor_iocp_insert (HevTaskIOReactorIOCP *self,
 }
 
 static HevTaskIOReactorIOCPNode *
-hev_task_io_reactor_iocp_lookup (HevTaskIOReactorIOCP *self, intptr_t handle)
+hev_task_io_reactor_iocp_lookup (HevTaskIOReactorIOCP *self, uintptr_t handle)
 {
     HevRBTreeNode *node = self->tree.root;
 
@@ -146,33 +153,78 @@ static VOID CALLBACK
 hev_task_io_reactor_iocp_handler (void *data, BOOLEAN fired)
 {
     HevTaskIOReactorIOCPNode *node = data;
-    atomic_int *pendingp = (atomic_int *)&node->pending;
     int res;
 
     if (fired)
         return;
 
-    if (atomic_exchange_explicit (pendingp, 1, memory_order_acq_rel))
-        return;
-
-    if (node->handle != (intptr_t)node->ehandle) {
+    if (node->handle != (uintptr_t)node->ehandle) {
         WSANETWORKEVENTS events;
+        uintptr_t sock = hev_sys_handle_to_socket (node->handle);
 
-        res = WSAEnumNetworkEvents ((SOCKET)node->handle, node->ehandle,
-                                    &events);
-        if (res || !events.lNetworkEvents) {
-            atomic_store_explicit (pendingp, 0, memory_order_release);
+        if (sock == HEV_SYS_INVALID_SOCKET) {
+            ResetEvent (node->ehandle);
             return;
         }
-        node->events = events.lNetworkEvents;
+
+        res = WSAEnumNetworkEvents (sock, node->ehandle, &events);
+        if (res || !events.lNetworkEvents)
+            return;
+        atomic_fetch_or_explicit ((atomic_int *)&node->events,
+                                  events.lNetworkEvents, memory_order_acq_rel);
     }
+
+    /* One pending completion per node, further events merge into it. */
+    if (atomic_exchange_explicit ((atomic_int *)&node->queued, 1,
+                                  memory_order_acq_rel))
+        return;
 
     hev_task_io_reactor_iocp_node_ref (node);
     res = PostQueuedCompletionStatus (node->ihandle, 1, 0, (LPOVERLAPPED)node);
     if (!res) {
-        atomic_store_explicit (pendingp, 0, memory_order_release);
+        atomic_store_explicit ((atomic_int *)&node->queued, 0,
+                               memory_order_release);
         hev_task_io_reactor_iocp_node_unref (node);
     }
+}
+
+/*
+ * A socket event is reset by WSAEnumNetworkEvents, so its wait is persistent
+ * and fires once per edge. A waitable handle can stay signaled (a process, a
+ * manual-reset event), so its wait is one-shot: it fires once and stays idle
+ * until the handle is added again, or it would spin the reactor.
+ */
+static BOOL
+hev_task_io_reactor_iocp_register (HevTaskIOReactorIOCPNode *node)
+{
+    ULONG flags = WT_EXECUTEINPERSISTENTTHREAD;
+
+    if (node->handle == (uintptr_t)node->ehandle)
+        flags |= WT_EXECUTEONLYONCE;
+
+    return RegisterWaitForSingleObject (&node->whandle, node->ehandle,
+                                        hev_task_io_reactor_iocp_handler, node,
+                                        INFINITE, flags);
+}
+
+static int
+hev_task_io_reactor_iocp_rearm (HevTaskIOReactorIOCPNode *node,
+                                HevTaskIOReactorSetupEvent *event)
+{
+    if (node->handle != (uintptr_t)node->ehandle || event->events)
+        return -1;
+
+    if (node->whandle) {
+        if (!UnregisterWaitEx (node->whandle, INVALID_HANDLE_VALUE))
+            return -1;
+        node->whandle = NULL;
+    }
+
+    node->data = event->data;
+    if (!hev_task_io_reactor_iocp_register (node))
+        return -1;
+
+    return 0;
 }
 
 static int
@@ -183,26 +235,28 @@ hev_task_io_reactor_iocp_add (HevTaskIOReactorIOCP *self,
     int res;
 
     node = hev_task_io_reactor_iocp_lookup (self, event->handle);
-    if (node) {
-        goto exit;
-    }
+    if (node)
+        return hev_task_io_reactor_iocp_rearm (node, event);
 
     node = hev_task_io_reactor_iocp_node_new ();
     if (!node)
         goto exit;
 
     if (event->events) {
+        uintptr_t sock = hev_sys_handle_to_socket (event->handle);
         long events;
 
-        node->ehandle = CreateEventA (NULL, FALSE, FALSE, NULL);
+        if (sock == HEV_SYS_INVALID_SOCKET)
+            goto free_node;
+
+        node->ehandle = CreateEventA (NULL, TRUE, FALSE, NULL);
         if (!node->ehandle)
             goto free_node;
 
         events = event->events | HEV_TASK_IO_REACTOR_EV_ER;
-        res = WSAEventSelect ((SOCKET)event->handle, node->ehandle, events);
+        res = WSAEventSelect (sock, node->ehandle, events);
         if (res)
             goto free_event;
-        node->registered_events = events;
     } else {
         node->ehandle = (void *)event->handle;
     }
@@ -210,25 +264,20 @@ hev_task_io_reactor_iocp_add (HevTaskIOReactorIOCP *self,
     node->data = event->data;
     node->handle = event->handle;
     node->ihandle = self->base.handle;
-    node->task_ref = hev_task_io_reactor_iocp_node_resolve_task_ref (event->data);
 
-    res = RegisterWaitForSingleObject (&node->whandle, node->ehandle,
-                                       hev_task_io_reactor_iocp_handler, node,
-                                       INFINITE, WT_EXECUTEINPERSISTENTTHREAD);
+    res = hev_task_io_reactor_iocp_register (node);
     if (!res)
         goto free_event;
 
-    res = hev_task_io_reactor_iocp_insert (self, node);
-    if (res < 0)
-        goto free_wait;
+    hev_task_io_reactor_iocp_insert (self, node);
 
     return 0;
 
-free_wait:
-    UnregisterWaitEx (node->whandle, INVALID_HANDLE_VALUE);
 free_event:
-    if (event->handle != (intptr_t)node->ehandle)
+    if (event->handle != (uintptr_t)node->ehandle) {
+        WSAEventSelect (hev_sys_handle_to_socket (event->handle), NULL, 0);
         WSACloseEvent (node->ehandle);
+    }
 free_node:
     hev_task_io_reactor_iocp_node_unref (node);
 exit:
@@ -245,17 +294,17 @@ hev_task_io_reactor_iocp_mod (HevTaskIOReactorIOCP *self,
     if (!node)
         return -1;
 
-    if (node->handle != (intptr_t)node->ehandle && event->events) {
+    if (node->handle != (uintptr_t)node->ehandle && event->events) {
+        uintptr_t sock = hev_sys_handle_to_socket (node->handle);
         long events = event->events | HEV_TASK_IO_REACTOR_EV_ER;
         int res;
 
-        if (events == node->registered_events)
-            return 0;
+        if (sock == HEV_SYS_INVALID_SOCKET)
+            return -1;
 
-        res = WSAEventSelect ((SOCKET)node->handle, node->ehandle, events);
+        res = WSAEventSelect (sock, node->ehandle, events);
         if (res)
             return -1;
-        node->registered_events = events;
     }
 
     return 0;
@@ -266,24 +315,12 @@ hev_task_io_reactor_iocp_del (HevTaskIOReactorIOCP *self,
                               HevTaskIOReactorSetupEvent *event)
 {
     HevTaskIOReactorIOCPNode *node;
-    int res;
 
     node = hev_task_io_reactor_iocp_lookup (self, event->handle);
     if (!node)
         return -1;
 
-    res = UnregisterWaitEx (node->whandle, INVALID_HANDLE_VALUE);
-    if (node->handle != (intptr_t)node->ehandle)
-        res &= WSACloseEvent (node->ehandle);
-    if (!res)
-        return -1;
-
-    node->ehandle = NULL;
-    node->whandle = NULL;
-    hev_rbtree_erase (&self->tree, &node->base);
-    hev_task_io_reactor_iocp_node_unref (node);
-
-    return 0;
+    return hev_task_io_reactor_iocp_node_detach (self, node);
 }
 
 HevTaskIOReactor *
@@ -302,7 +339,7 @@ hev_task_io_reactor_new (void)
         return NULL;
     }
 
-    pthread_mutex_init (&self->mutex, NULL);
+    hev_sys_mutex_init (&self->mutex);
     self->base.handle = handle;
 
     return &self->base;
@@ -313,8 +350,35 @@ hev_task_io_reactor_destroy (HevTaskIOReactor *_self)
 {
     HevTaskIOReactorIOCP *self = (HevTaskIOReactorIOCP *)_self;
 
+    hev_sys_mutex_lock (&self->mutex);
+    while (self->tree.root) {
+        HevTaskIOReactorIOCPNode *node;
+
+        node = container_of (self->tree.root, HevTaskIOReactorIOCPNode, base);
+        if (hev_task_io_reactor_iocp_node_detach (self, node) < 0) {
+            hev_sys_mutex_unlock (&self->mutex);
+            return;
+        }
+    }
+    hev_sys_mutex_unlock (&self->mutex);
+
+    for (;;) {
+        OVERLAPPED *overlap = NULL;
+        ULONG_PTR key = 0;
+        DWORD bytes = 0;
+        BOOL ok;
+
+        ok = GetQueuedCompletionStatus (_self->handle, &bytes, &key, &overlap,
+                                        0);
+        if (overlap)
+            hev_task_io_reactor_iocp_node_unref (
+                (HevTaskIOReactorIOCPNode *)overlap);
+        else if (!ok)
+            break;
+    }
+
     CloseHandle (_self->handle);
-    pthread_mutex_destroy (&self->mutex);
+    hev_sys_mutex_fini (&self->mutex);
     hev_free (self);
 }
 
@@ -330,7 +394,7 @@ hev_task_io_reactor_setup (HevTaskIOReactor *_self,
     if (!events || count <= 0)
         return res;
 
-    pthread_mutex_lock (&self->mutex);
+    hev_sys_mutex_lock (&self->mutex);
 
     switch (events->op) {
     case HEV_TASK_IO_REACTOR_OP_ADD:
@@ -345,7 +409,7 @@ hev_task_io_reactor_setup (HevTaskIOReactor *_self,
         break;
     }
 
-    pthread_mutex_unlock (&self->mutex);
+    hev_sys_mutex_unlock (&self->mutex);
 
     return res;
 }
@@ -374,13 +438,15 @@ retry:
     }
 
     node = (HevTaskIOReactorIOCPNode *)overlap;
+    atomic_store_explicit ((atomic_int *)&node->queued, 0,
+                           memory_order_release);
+    events->events = atomic_exchange_explicit ((atomic_int *)&node->events, 0,
+                                               memory_order_acq_rel);
+    events->data = node->data;
     res = node->ehandle && node->whandle;
-    if (res) {
-        events->events = node->events;
-        events->data = node->data;
-        atomic_store_explicit ((atomic_int *)&node->pending, 0,
-                               memory_order_release);
-    }
+    /* A socket node without events was merged into an earlier wakeup. */
+    if (node->handle != (uintptr_t)node->ehandle && !events->events)
+        res = 0;
     hev_task_io_reactor_iocp_node_unref (node);
 
     if (!res)
@@ -389,4 +455,4 @@ retry:
     return 1;
 }
 
-#endif /* defined(__MSYS__) */
+#endif /* defined(__MSYS__) || (defined(_WIN32) && !defined(__CYGWIN__)) */

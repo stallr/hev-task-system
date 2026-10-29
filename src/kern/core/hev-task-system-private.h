@@ -16,6 +16,7 @@
 #include <hev-task.h>
 #include <hev-task-system.h>
 
+#include "sys/hev-sys-private.h"
 #include "kern/task/hev-task-private.h"
 #include "kern/time/hev-task-timer.h"
 #include "kern/io/hev-task-io-reactor.h"
@@ -53,7 +54,6 @@ struct _HevTaskSystemContext
     int shutdown_requested;
 
     struct timespec sched_time;
-
     jmp_buf kernel_context;
 #ifdef _WIN32
     void *kernel_fiber;
@@ -62,6 +62,7 @@ struct _HevTaskSystemContext
     int owns_kernel_fiber;
 #endif
 
+    HevSysTaskStack sys_task_stack;
     HevList all_tasks;
 };
 
