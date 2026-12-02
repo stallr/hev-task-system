@@ -48,6 +48,16 @@ check_zero (void)
         assert (*p == 0);
 }
 
+static __attribute__ ((noinline)) void
+release_at (int depth)
+{
+    volatile unsigned char *pad = alloca (depth);
+
+    pad[0] = 0;
+    touch_stack (0x5a);
+    hev_task_release_stack (hev_task_self ());
+}
+
 static void
 call_entry (HevTaskCall *call)
 {
@@ -72,6 +82,11 @@ task_entry (void *data)
         check_zero ();
 #endif
     }
+
+    /* Release from every offset within a page, so the margin kept below the
+     * release frame is checked against all page alignments. */
+    for (i = 16; i <= 4096 + 16; i += 48)
+        release_at (i);
 
     memset ((void *)live, 0xa5, sizeof (live));
     hev_task_call_jump (call, call_entry);
