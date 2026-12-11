@@ -45,6 +45,7 @@ struct _HevTaskIOReactorIOCPNode
     void *ehandle; /* event to wait for */
     void *packet; /* wait completion packet */
     int armed; /* a completion is pending or queued */
+    long events; /* the WSAEventSelect mask of a socket */
 };
 
 typedef long (WINAPI *HevNtCreateWaitCompletionPacket) (PHANDLE, unsigned long,
@@ -224,6 +225,7 @@ hev_task_io_reactor_iocp_add (HevTaskIOReactorIOCP *self,
 
         if (WSAEventSelect (sock, node->ehandle, events))
             goto free_event;
+        node->events = events;
     } else {
         node->ehandle = (void *)event->handle;
     }
@@ -268,8 +270,14 @@ hev_task_io_reactor_iocp_mod (HevTaskIOReactorIOCP *self,
         if (sock == HEV_SYS_INVALID_SOCKET)
             return -1;
 
+        /* WSAEventSelect clears the recorded network events: an unchanged
+         * mask (hev_task_io_poll adds, then mods) must not lose an edge. */
+        if (events == node->events)
+            return 0;
+
         if (WSAEventSelect (sock, node->ehandle, events))
             return -1;
+        node->events = events;
     }
 
     return 0;
