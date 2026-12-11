@@ -25,7 +25,9 @@ extern "C" {
 typedef SSIZE_T ssize_t;
 #endif
 
-#ifndef _MODE_T_DEFINED
+#ifdef __MINGW32__
+#include <sys/types.h> /* MinGW's own mode_t, guarded by _MODE_T_ */
+#elif !defined(_MODE_T_DEFINED)
 #define _MODE_T_DEFINED
 typedef unsigned int mode_t;
 #endif
