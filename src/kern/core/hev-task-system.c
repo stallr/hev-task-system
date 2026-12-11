@@ -8,10 +8,6 @@
  */
 
 #include <stdlib.h>
-#ifdef _WIN32
-#include <winsock2.h>
-#include <windows.h>
-#endif
 
 #include <hev-task-system.h>
 #include <hev-memory-allocator.h>
@@ -23,26 +19,6 @@
 #include "hev-task-system-private.h"
 
 __thread HevTaskSystemContext *hev_task_system_tls_context;
-
-#ifdef _WIN32
-static int
-hev_task_system_prepare_windows_fiber (HevTaskSystemContext *context)
-{
-    if (IsThreadAFiber ()) {
-        context->kernel_fiber = GetCurrentFiber ();
-        context->owns_kernel_fiber = 0;
-        return 0;
-    }
-
-    context->kernel_fiber =
-        ConvertThreadToFiberEx (NULL, FIBER_FLAG_FLOAT_SWITCH);
-    if (!context->kernel_fiber)
-        return -1;
-
-    context->owns_kernel_fiber = 1;
-    return 0;
-}
-#endif
 
 static inline void
 hev_task_system_set_context (HevTaskSystemContext *context)
@@ -84,21 +60,11 @@ hev_task_system_init (void)
         goto free_timer;
 #endif
 
-#ifdef _WIN32
-    /* UNPINNED: no host test reaches this Windows fiber failure unwind;
-     * the detector is freed here only when ENABLE_STACK_OVERFLOW_DETECTOR
-     * created one. */
-    if (hev_task_system_prepare_windows_fiber (context) < 0) {
-        if (context->stack_detector)
-            hev_task_stack_detector_destroy (context->stack_detector);
-        goto free_timer;
-    }
-#endif
     hev_task_system_set_context (context);
 
     return 0;
 
-#if defined(ENABLE_STACK_OVERFLOW_DETECTOR) || defined(_WIN32)
+#ifdef ENABLE_STACK_OVERFLOW_DETECTOR
 free_timer:
     hev_task_timer_destroy (context->timer);
 #endif
@@ -136,10 +102,6 @@ hev_task_system_fini (void)
 #endif
     hev_task_timer_destroy (context->timer);
     hev_task_io_reactor_destroy (context->reactor);
-#ifdef _WIN32
-    if (context->owns_kernel_fiber)
-        ConvertFiberToThread ();
-#endif
     hev_free (context);
     hev_task_system_set_context (NULL);
 
