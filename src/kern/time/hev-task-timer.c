@@ -31,7 +31,7 @@ struct _HevTaskTimer
 
     /* One-shot timestamp recorded by wait() right before it yields. The
      * blocking poll consumes it for the epoll timeout, saving a clock
-     * read; wake() drops it so it never survives a schedule pass. */
+     * read. wake() drops it; a pass that skips the poll keeps it. */
     struct timespec cached_curr;
     int cached_curr_valid;
 
@@ -201,7 +201,7 @@ hev_task_timer_wake (HevTaskTimer *self)
     HevRBTreeNode *node;
     struct timespec curr;
 
-    /* Ends a schedule pass: the cached timestamp must never outlive it. */
+    /* Ends a schedule pass: drop the cached timestamp. */
     self->cached_curr_valid = 0;
 
     node = hev_rbtree_cached_first (&self->sort_tree);

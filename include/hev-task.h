@@ -236,8 +236,8 @@ void hev_task_yield (HevTaskYieldType type);
  * hev_task_trim_stack:
  *
  * Release the unused stack memory below the caller's frame back to the
- * operating system. The pages are allocated again (zero-filled) when they
- * are next accessed, so nothing live may be stored below the caller's frame.
+ * operating system. Its contents are undefined afterwards, so nothing live
+ * may be stored below the caller's frame.
  * Must be called from a task. Does nothing if the caller is not running on
  * the task's own stack (e.g. inside hev_task_call_jump).
  *

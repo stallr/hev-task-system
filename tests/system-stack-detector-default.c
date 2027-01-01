@@ -13,9 +13,8 @@
  * thread, which threads that never ran hev_task_system_init (Go and Rust
  * threads in the same process) do not have.
  *
- * CI: only `make tests` in this repository builds and runs this file (and
- * that loop does not stop on a failure); the x-engine CI does not run it
- * until the tunnel adds a host-test target for it.
+ * CI: x-engine build.yml builds and runs this file; `make tests` also runs
+ * it but does not stop on a failure.
  */
 
 #include <stdio.h>
